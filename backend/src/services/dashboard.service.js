@@ -1,15 +1,18 @@
 const { fn, col, literal } = require('sequelize');
 const { Owner, Product, Sale } = require('../models');
 
-async function getDashboard() {
-  const products = await Product.findAll({
+async function getDashboard({ page, pageSize }) {
+  const { count: total, rows: products } = await Product.findAndCountAll({
     attributes: ['id', 'ownerId', 'name', 'category', 'priceCents', 'stock'],
     order: [['name', 'ASC'], ['id', 'ASC']],
+    limit: pageSize,
+    offset: (page - 1) * pageSize,
     raw: true,
   });
 
   const salesRows = await Sale.findAll({
     attributes: ['productId', [fn('SUM', col('quantity')), 'units'], [fn('SUM', literal('quantity * price_cents')), 'revenueCents']],
+    where: { productId: products.map((product) => product.id) },
     group: ['productId'],
     raw: true,
   });
@@ -34,7 +37,7 @@ async function getDashboard() {
     });
   }
 
-  return { updatedAt: new Date().toISOString(), products: rows };
+  return { updatedAt: new Date().toISOString(), page, pageSize, total, products: rows };
 }
 
 async function getOwner(id) {

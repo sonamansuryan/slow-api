@@ -288,6 +288,56 @@ What it shows:
 
 Measured with the baseline commands. The click-to-owner times and the browser checks come from a second CDP script kept outside the repo, like the measurement script; it delays or fails owner requests through the DevTools `Fetch` domain. The click breakdown comes from a DevTools trace of one load and one click.
 
+### Step 3: pagination, sales per page, `sales(product_id)` index (D1, D5, D6, D7)
+
+**Changes:**
+- `backend/migrations/20261201150000-add-sales-product-id-index.js` (new): an index on `sales(product_id)`; `down` removes it.
+- `backend/src/controllers/dashboard.controller.js`: `GET /api/dashboard` takes `page` (default 1) and `pageSize` (default 50, at most 100); any other value returns 400. The owner id goes through the same check.
+- `backend/src/services/dashboard.service.js`: one page of products plus the total (`findAndCountAll`), and the sales sums only for the products on that page. The response is `{ updatedAt, page, pageSize, total, products }`.
+- `frontend/src/App.jsx`, `frontend/src/styles.css`: Previous/Next buttons and "Page X of Y" next to the status line, which keeps the total. A page change loads the new page at once, and the 15-second reload reloads the current page. Changing the page aborts the requests of the page left behind, so a late answer is never shown.
+
+**Query plan of the sales sums for the first page** (`EXPLAIN` / `EXPLAIN ANALYZE`):
+- before the index: `type: ALL` over 1,000,000 sales and `Using temporary`, 180 ms;
+- after: `type: range` on `sales_product_id`, 2,629 rows, no temporary table, 3.8 ms.
+
+Building the index took 1.1 s. Reseeding production data with the index in place took 13.1 s (12.1 s without it).
+
+**Checks:**
+- Data: the comparison script (all 200 pages of 100 products, all 2,000 owners) found no differences.
+- API: pages 1, 2 and 400, and page 200 with `pageSize=100`, match the baseline order; page 401 is empty and reports the right total. `page=0`, `abc`, `-1`, `1.5`, an empty value, `01`, a repeated `page`, and `pageSize=0`, `101` and `abc` return 400.
+- Migration: `npx sequelize-cli db:migrate:undo` removes the index, and `npm run db:migrate` adds it back.
+- Browser (headless Chrome, scripted clicks): 20 of 20 checks passed. All 400 pages, reached with Next, match the baseline in order and formatting; Previous is disabled on page 1 and Next on page 400. The step-2 checks still pass: open, close, switch, one open row at a time, the owner details, a fast second click, a failed owner request, and the open row's refresh. The 15-second reload requests the current page. An open row isn't shown on other pages and is open again when its page comes back. With the answer for page 2 delayed by 800 ms and Previous clicked before it arrived, page 1 stayed on screen. A screenshot was checked by eye.
+- Default seed: the first product and owner 31 match README's example, and the 20 browser checks passed on 500 products (10 pages). After reseeding production data, the comparison script again found no differences.
+
+| Measurement | Baseline | Step 1 | Step 2 | Step 3 |
+|---|---|---|---|---|
+| `GET /api/dashboard`, median of 3 after a warm-up | 8.37 s | 0.70 s | 0.47 s | **12 ms** (page 400: 16.5 ms) |
+| Response size | 19,283,764 B | 19,283,764 B | 2,932,437 B | **7,389 B** |
+| Queries per request | 20,002 | 3 | 2 | 3: page of products, total, sales |
+| Time inside MySQL, one request | about 1.5 s | about 0.47 s | about 0.43 s | about 12 ms: products 6.7 ms, sales 3.5 ms, total 2.0 ms |
+| Node CPU per request | about 6.5 s | about 0.3 s | about 0.07 s | about 2 ms |
+| `GET /api/owners/:id`, 50 owners one after another | | | median 4.3 ms | median 4.1 ms |
+| Five loads at the same time | 31.5–32.3 s each | 1.67–1.86 s each | 0.56–0.84 s each | **20–30 ms each** (three runs) |
+| `/health` while the API is busy | median 6.8 ms | 318–426 ms | up to about 0.5 s | median 2.7 ms, max 74 ms |
+| Dashboard appears in the browser, 3 cold loads | median 10.5 s | median 3.76 s | median 2.68 s | **median 92 ms** (122, 89, 92 ms) |
+| … of which waiting for the API | 8.1–9.2 s | 0.72–0.78 s | 0.48–0.51 s | 14–23 ms |
+| Long tasks after the response | about 1.0 s and 1.15 s | 1.0–1.8 s and 1.2 s | 0.9–1.0 s and 1.1–1.2 s | none |
+| DOM after load; JS heap | 140,023 elements; 49.8 MB | 140,023; 49.8 MB | 140,023; 34 MB | **377 elements; 1.7 MB** |
+| Opening a row: click until the owner is shown | 328 ms | 320 ms | 549–674 ms | **41–50 ms** |
+| Next page: click until the new rows are shown | | | | 41 ms |
+| Tab left idle for 60 s | 4 reloads, 77.1 MB | 4 reloads, 77.1 MB | 4 reloads, 11.7 MB | 4 reloads, **30 KB** |
+
+What it shows:
+
+- A request takes 12 ms instead of 0.47 s (8.37 s at baseline), and the response is 7.4 KB. Five loads at once take 20–30 ms each, and 100 loads sent 5 at a time finished in 0.59 s while `/health` stayed at a median of 2.7 ms, so the connection pool no longer fills up.
+- The index turns the sales sums of a page from a scan of all 1,000,000 sales (180 ms) into a range read of about 2,600 rows (3.8 ms). Without it, page 1 took 0.15 s during the migration check.
+- The browser shows the dashboard 92 ms after navigation instead of 10.5 s: 377 elements and no long tasks. Opening a row shows the owner after 41–50 ms, which removes the slowdown of step 2; "Loading..." is visible for about 15 ms.
+- An idle tab downloads 30 KB a minute instead of 77 MB.
+- What remains, as input for the optional indexes of D7: the products page query is now the largest part of a request, a full scan of the 20,000 products plus a sort (`type: ALL`, `Using filesort`): 6.7 ms for page 1 and 11.2 ms for page 400, where all 20,000 rows are sorted. The owner's product count also scans the 20,000 products (3–4 ms), but runs only while a row is open.
+- Column widths now follow the 50 rows on the page, so they can shift slightly between pages. Values and formatting are unchanged.
+
+Measured with the baseline commands, with two exceptions. Node CPU per request is the API process's user and system time over 100 page requests (`/proc`); at about 2 ms per request, a CPU profile sampled every 250 µs would be too coarse. Five loads now finish within 30 ms, too fast for a `/health` check every 500 ms, so 100 loads were sent 5 at a time, with `/health` and an unknown route probed every 10 ms.
+
 ## Sources
 
 - curl write-out variables: https://curl.se/docs/manpage.html#-w
@@ -311,3 +361,8 @@ Measured with the baseline commands. The click-to-owner times and the browser ch
 - React, fetching data in an Effect: the cleanup aborts or ignores the previous request (step 2, `OwnerDetails`): https://react.dev/learn/synchronizing-with-effects#fetching-data
 - Express, errors thrown in async handlers reach the error-handling middleware (step 2, `HttpError` in the owner handler): https://expressjs.com/en/guide/error-handling.html
 - Sequelize connection pool (`pool` option): https://sequelize.org/docs/v6/other-topics/connection-pool/. The default of 5 connections is set in `node_modules/sequelize/lib/dialects/abstract/connection-manager.js` (Sequelize 6.37.8); the docs show 5 only as an example.
+- Sequelize `limit` and `offset` for pagination (step 3): https://sequelize.org/docs/v6/core-concepts/model-querying-basics/#limits-and-pagination
+- Sequelize `findAndCountAll`, the page's rows plus the total count (step 3): https://sequelize.org/docs/v6/core-concepts/model-querying-finders/#findandcountall
+- Sequelize migrations with `up` and `down`, `db:migrate:undo` (step 3): https://sequelize.org/docs/v6/other-topics/migrations/
+- Sequelize `queryInterface.addIndex` (and `removeIndex`) (step 3): https://sequelize.org/api/v6/class/src/dialects/abstract/query-interface.js~queryinterface#instance-method-addIndex
+- MySQL `LIMIT` with `ORDER BY`; with a filesort, most or all matching rows are still sorted (step 3, products page query): https://dev.mysql.com/doc/refman/8.4/en/limit-optimization.html
