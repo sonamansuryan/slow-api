@@ -15,8 +15,14 @@ export default function App() {
   useEffect(() => {
     // Aborting on a page change (or unmount) drops the answers for a page the user has left.
     const controller = new AbortController();
+    let timer;
+    let loading = false;
 
+    // The next reload starts REFRESH_MS after the previous one has finished, so reloads never
+    // overlap, and none is scheduled while the tab is hidden.
     async function load() {
+      if (loading) return;
+      loading = true;
       try {
         const response = await fetch(`/api/dashboard?page=${page}`, { signal: controller.signal });
         if (!response.ok) throw new Error(`Request failed with status ${response.status}`);
@@ -27,15 +33,26 @@ export default function App() {
         setPageCount(Math.max(1, Math.ceil(data.total / data.pageSize)));
         setError(null);
       } catch (err) {
-        if (err.name !== 'AbortError') setError(err.message);
+        if (err.name === 'AbortError') return;
+        setError(err.message);
+      } finally {
+        loading = false;
       }
+      if (!document.hidden) timer = setTimeout(load, REFRESH_MS);
+    }
+
+    // Hidden: stop reloading. Visible again: reload at once.
+    function onVisibilityChange() {
+      clearTimeout(timer);
+      if (!document.hidden) load();
     }
 
     load();
-    const timer = setInterval(load, REFRESH_MS);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
-      clearInterval(timer);
+      clearTimeout(timer);
       controller.abort();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [page]);
 

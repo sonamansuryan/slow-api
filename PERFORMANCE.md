@@ -360,6 +360,31 @@ Page 1, the first screen the team mostly looks at (README), now takes about half
 
 **Checks:** the comparison script found no differences, and `db:migrate:undo` and `db:migrate` remove and add the index (built in 0.07 s).
 
+### Step 4: reloads that wait for each other and pause in hidden tabs (D4)
+
+**Change** (`frontend/src/App.jsx`): the 15-second reload uses `setTimeout` instead of `setInterval`. The next reload is scheduled 15 s after the previous one has finished, and never while another one is running. While the tab is hidden, no reload is scheduled; when it becomes visible again (`visibilitychange`), the page reloads at once. The open owner still reloads with the list.
+
+Measured with a third CDP script, kept outside the repo like the others, with Chrome's default background-tab behavior; first on the step 3 build, then on this one:
+
+| Measurement | Step 3 | Step 4 |
+|---|---|---|
+| First answer held back for 20 s: list requests started while it was on its way | 1, at 15 s | **0**; the next one started at 35 s, 15 s after the first had finished |
+| Status line once the held answer arrived | went back from "updated 3:24:52 PM" to "3:24:37 PM": the older answer overwrote newer data | showed the held answer, then the next one; never older data |
+| Tab hidden for 40 s behind a second tab, with a row open: list and owner requests | 3 and 3 | **0 and 0** |
+| Tab shown again: first list request, first owner request | none within 3 s (the interval decides) | after **27 ms** and 64 ms |
+
+What it shows:
+
+- The overlap that D4 expected from reading the code is real: with `setInterval`, a slow answer was still on its way when the next reload started, and when it arrived it put older numbers on the screen. Now a reload never starts while another is running.
+- A hidden tab no longer reloads at all, and its numbers are current again about 30 ms after the tab is shown, which is the staleness D4 accepted.
+
+**Checks:**
+- Browser (headless Chrome, scripted clicks): the 20 checks of step 3 passed, including the 15-second reload of the current page and the open owner.
+- Data: the comparison script found no differences.
+- Default seed: README's example matches, and the 20 browser checks passed on 500 products. After reseeding production data, the comparison script again found no differences.
+
+The standard measurements didn't change with this step: the dashboard appears after 84 ms (median of 111, 84 and 71 ms), with 377 elements and no long tasks; opening a row takes 24 ms, 16 ms and under 16 ms to the next paint; a visible idle tab reloads 4 times a minute (30 KB); page 1 takes 6.7 ms in the API.
+
 ## Sources
 
 - curl write-out variables: https://curl.se/docs/manpage.html#-w
