@@ -168,6 +168,7 @@ Based on the findings above. D6 and D7 follow from D1 and D2.
 - **D7. An index on `sales(product_id)`,** in a new migration with a `down`. Indexes on `products(name, id)` and `products(owner_id)` are added only if `EXPLAIN` on the new queries shows a need.
   - Why: without an index, MySQL reads the whole table to find one page's sales; with it, about 2,500 rows (50 products × about 50 sales).
   - Accepted: more disk space and slightly slower inserts (about 1,400 sales a day). InnoDB adds a secondary index in place, and the table stays readable and writable meanwhile.
+  - Decided after step 3, on its `EXPLAIN` results: `products(name, id)` is added (step 3b); `products(owner_id)` is not.
 - **D8. An automated data comparison, plus manual checks in the browser.** A Node script in `backend/scripts/`, without new dependencies, rebuilds the full list from all pages and every owner from the owner endpoint. It compares them with `../baseline-dashboard.json` (order, product fields, sales, owner fields, product counts), lists the differences, and exits with an error if there are any. In the browser: formatting, opening and closing rows, one open row at a time, reloads, paging, the hidden-tab pause, and the default seed.
   - Why: README requirement 6; 20,000 products and 2,000 owners can't be checked by eye. The seed is deterministic, including dates (`backend/scripts/seed.js`), so the baseline stays valid after `db:reset`.
 - **README:** "How the dashboard works" and "Endpoints" are updated at the end to describe the new behavior. "Your task" and "Known issues" stay as they are.
@@ -337,6 +338,27 @@ What it shows:
 - Column widths now follow the 50 rows on the page, so they can shift slightly between pages. Values and formatting are unchanged.
 
 Measured with the baseline commands, with two exceptions. Node CPU per request is the API process's user and system time over 100 page requests (`/proc`); at about 2 ms per request, a CPU profile sampled every 250 µs would be too coarse. Five loads now finish within 30 ms, too fast for a `/health` check every 500 ms, so 100 loads were sent 5 at a time, with `/health` and an unknown route probed every 10 ms.
+
+### Step 3b: index for the sorted pages (D7)
+
+Decided after step 3, on its `EXPLAIN` results: add `products(name, id)`, because the products page query had become the largest part of a request; don't add `products(owner_id)`, because the owner's product count takes 3–4 ms and runs only while a row is open.
+
+**Change:** `backend/migrations/20261201160000-add-products-name-index.js` (new): an index on `products(name, id)`; `down` removes it. No code change.
+
+**Query plan of the products page query** (`EXPLAIN` / `EXPLAIN ANALYZE`):
+- page 1, before: `type: ALL` and `Using filesort`, a scan of all 20,000 products, 7.2 ms;
+- page 1, after: `type: index` on `products_name_id`, 50 rows and no sort, 0.12 ms;
+- deeper pages: pages 1 and 10 use the index, but from page 20 on MySQL's cost estimate prefers the full scan and sort, as before the index (page 400: 12.5 ms, all 20,000 rows sorted).
+
+| Measurement | Step 3 | Step 3b |
+|---|---|---|
+| `GET /api/dashboard` (page 1), median of 3 | 12.0 ms | **6.7 ms** |
+| … products query inside MySQL | 6.7 ms, 20,050 rows examined | 0.25 ms, 50 rows |
+| `GET /api/dashboard?page=400`, median of 3 | 16.5 ms | 16.5 ms |
+
+Page 1, the first screen the team mostly looks at (README), now takes about half the time; deep pages are unchanged.
+
+**Checks:** the comparison script found no differences, and `db:migrate:undo` and `db:migrate` remove and add the index (built in 0.07 s).
 
 ## Sources
 
