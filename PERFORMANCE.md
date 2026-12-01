@@ -235,6 +235,17 @@ What it shows:
 
 Measured with the baseline commands. Queries and MySQL time come from `performance_schema` for one request (statements from my own MySQL client and connection set-up left out); the CPU profile was recorded through the inspector, as in the findings. `/health` was also sampled every 25–50 ms to see how long the event loop is blocked.
 
+### Data comparison script (D8)
+
+`backend/scripts/compare-with-baseline.js` compares what the API serves with the saved baseline, without new dependencies. It reads every product (page by page once the API is paginated) and every owner (from `GET /api/owners/:id` once it exists, until then from the product rows). It compares the fields the page shows: the order of the products, name, category, price, stock, units sold, revenue and owner, and each owner's name, company, email, phone, city, owner since and product count. It lists the differences and exits with code 1 if there are any.
+
+Run it from `backend/` while the API is running: `node scripts/compare-with-baseline.js ../../baseline-dashboard.json`
+
+How the script itself was checked:
+- Against the current API (after step 1): no differences for 20,000 products and 2,000 owners, in about 1.2 s.
+- Against a copy of the baseline with four deliberate changes (one stock value, two products swapped, one owner's product count, one owner copy with another email): it reported exactly those four and exited with code 1.
+- Against a throwaway mock of the planned API (pages and an owner endpoint, served from the baseline file): no differences. With page 3 repeating page 4, it reported the 100 duplicated and the 100 missing products; with one wrong product count, it reported that owner.
+
 ## Sources
 
 - curl write-out variables: https://curl.se/docs/manpage.html#-w
