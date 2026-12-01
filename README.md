@@ -40,26 +40,32 @@ If port 3309 is taken on your machine, change `DB_PORT` in `backend/.env` before
 
 ## How the dashboard works
 
-- When the page opens, it loads everything from `GET /api/dashboard`. It loads it again every 15 seconds so the numbers stay current.
-- It shows one row per product, sorted by name: product, category, price, stock, units sold and revenue.
-- Clicking a row opens it and shows the product's owner: name, company, email, phone, city, owner since, and how many products they sell. Clicking again closes it. One row is open at a time.
+- It shows 50 products at a time, one row per product, sorted by name: product, category, price, stock, units sold and revenue. Previous and Next move between pages; the header shows the page number and the total number of products.
+- It loads the current page from `GET /api/dashboard?page=N` and loads it again 15 seconds after the previous load has finished, so the numbers stay current. While the browser tab is hidden it doesn't reload; it reloads at once when the tab is shown again.
+- Clicking a row opens it and loads the product's owner from `GET /api/owners/:id`: name, company, email, phone, city, owner since, and how many products they sell. The open row reloads its owner together with the page. Clicking again closes it. One row is open at a time.
 
 ## Endpoints
 
 | Method | Path | Description |
 |---|---|---|
 | GET | `/health` | Database connectivity check |
-| GET | `/api/dashboard` | Every product with its sales totals and its owner |
+| GET | `/api/dashboard` | One page of products, sorted by name, with their sales totals |
+| GET | `/api/owners/:id` | One owner, with how many products they sell |
+
+`GET /api/dashboard` takes two optional query parameters: `page` (default 1) and `pageSize` (default 50, at most 100). A value that isn't a positive integer, or a `pageSize` above 100, returns 400. A page after the last one returns an empty `products` list.
 
 ```bash
-curl http://localhost:4000/api/dashboard
+curl "http://localhost:4000/api/dashboard?page=1"
 ```
 
-The response holds every product; with the default seed that is 500. This example shows only the first one:
+With the default seed there are 500 products, so 10 pages of 50. This example shows only the first product of page 1:
 
 ```json
 {
   "updatedAt": "2026-11-06T08:17:39.380Z",
+  "page": 1,
+  "pageSize": 50,
+  "total": 500,
   "products": [
     {
       "id": 10,
@@ -67,25 +73,32 @@ The response holds every product; with the default seed that is 500. This exampl
       "category": "Books",
       "priceCents": 3287,
       "stock": 311,
-      "description": "A popular choice for gifts, offices and first apartments. Made from durable materials that hold up to daily use. Backed by a two-year warranty from the manufacturer. Every unit is checked twice before it leaves the warehouse. Compatible with most standard accessories on the market.",
-      "createdAt": "2026-02-25T03:35:54.000Z",
+      "ownerId": 31,
       "sales": {
         "units": 56,
         "revenueCents": 184072
-      },
-      "owner": {
-        "id": 31,
-        "name": "Grace Lewis",
-        "company": "Lewis Supply",
-        "email": "grace.lewis.31@example.com",
-        "phone": "+1 555 0124",
-        "city": "Vienna",
-        "notes": "Occasionally late with restocking before holidays. Requested access to the new bulk upload tool. Interested in joining the featured sellers programme. Payouts go to a business account in the euro area.",
-        "createdAt": "2025-07-28T08:09:51.000Z",
-        "productCount": 7
       }
     }
   ]
+}
+```
+
+`GET /api/owners/:id` returns 400 for an id that isn't a positive integer and 404 for an unknown owner:
+
+```bash
+curl http://localhost:4000/api/owners/31
+```
+
+```json
+{
+  "id": 31,
+  "name": "Grace Lewis",
+  "company": "Lewis Supply",
+  "email": "grace.lewis.31@example.com",
+  "phone": "+1 555 0124",
+  "city": "Vienna",
+  "createdAt": "2025-07-28T08:09:51.000Z",
+  "productCount": 7
 }
 ```
 
