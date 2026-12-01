@@ -199,6 +199,42 @@ One commit per step. Each step is measured under the baseline conditions and che
 - **Keyset pagination:** avoids reading the skipped rows of deep pages but makes "Page X of Y" harder; not needed at 20,000 rows.
 - **A longer reload interval:** changes the documented behavior.
 
+## Results by step
+
+Each step is measured like the baseline (same data, Node 22, production build, no other dashboard tab, the same commands), and its data is checked before the next step starts.
+
+### Step 1: one owners query and a single-pass count (D6, interim)
+
+**Change** (`backend/src/services/dashboard.service.js`): the owners of all products are loaded with one query (`WHERE id IN (…)`) instead of one `getOwner()` per product, and the products per owner are counted in one pass over the products instead of one `filter` over all products per owner.
+
+**Data check:** the response is byte-for-byte identical to `../baseline-dashboard.json` apart from `updatedAt`.
+
+| Measurement | Baseline | Step 1 |
+|---|---|---|
+| `GET /api/dashboard`, median of 3 after a warm-up | 8.37 s | **0.70 s** (0.74, 0.70, 0.69 s; first request after start 0.80 s) |
+| Response size | 19,283,764 B | 19,283,764 B |
+| Queries per request | 20,002 | **3**: products, sales, owners |
+| Time inside MySQL, one request | about 1.5 s | about 0.47 s: sales 410 ms, products 58 ms, owners 3.7 ms |
+| Node CPU per request (CPU profile, time not idle) | about 6.5 s | about 0.3 s |
+| Five loads at the same time | 31.5–32.3 s each | **1.67–1.86 s each** (two more runs: 1.07–1.80 s, 0.97–1.64 s) |
+| `/health` during those five loads, every 500 ms | median 6.8 ms, max 210 ms | 318, 328, 426 ms (only 3 checks; see below) |
+| Dashboard appears in the browser, 3 cold loads | median 10.5 s | **median 3.76 s** (3.20, 3.90, 3.76 s) |
+| … of which waiting for the API | 9.18, 8.09, 8.09 s | 0.78, 0.72, 0.74 s |
+| … of which browser work after the response | about 2.2 s each | 2.2, 3.0, 2.8 s (see below) |
+| DOM after load | 140,023 elements | 140,023 elements |
+| Opening a row, 3 rows | median 328 ms | median 320 ms (432, 320, 304 ms) |
+| Tab left idle for 60 s | 4 reloads, 77.1 MB; 8.1–8.9 s each on the server | 4 reloads, 77.1 MB; 0.74–0.94 s each on the server |
+
+What it shows:
+
+- The two loops were the main bottleneck: removing them cut the API time by 92% (expected: about 92%) and the queries from 20,002 to 3. Five loads at once take under 2 s each instead of 32 s.
+- The biggest remaining part is the sales sum: 410 ms of the 0.70 s, a full scan of all 1,004,255 sales on every request. Step 3 limits it to one page and adds the index (D6, D7).
+- The payload and the browser are unchanged, as expected: 19.3 MB, 20,000 rendered rows, and about 320 ms to open a row. Steps 2 and 3 address them.
+- `/health` is slower under load than at baseline. A request now does about 0.3 s of CPU work in a few long pieces, where before 6.5 s were split into small pieces by 20,000 awaits. Sampled every 25 ms during one request, `/health` took median 2.5 ms, p90 138 ms, max 167 ms; sampled every 50 ms during five loads at once, median 166 ms, p90 446 ms, max 559 ms. The CPU profile's biggest pieces are serializing the 19.3 MB (95 ms) and building Sequelize objects for 20,000 products and 2,000 owners (94 ms). Steps 2 and 3 shrink both.
+- Browser loads 2 and 3 spent 0.6–0.7 s more in script than load 1 (first long task 1.76 s and 1.63 s instead of 1.04 s), with the same frontend and bytes; load 1 matches the baseline. Not investigated further, because step 3 removes this rendering work.
+
+Measured with the baseline commands. Queries and MySQL time come from `performance_schema` for one request (statements from my own MySQL client and connection set-up left out); the CPU profile was recorded through the inspector, as in the findings. `/health` was also sampled every 25–50 ms to see how long the event loop is blocked.
+
 ## Sources
 
 - curl write-out variables: https://curl.se/docs/manpage.html#-w
@@ -218,3 +254,4 @@ One commit per step. Each step is measured under the baseline conditions and che
 - `setInterval` when the work can take longer than the interval; recursive `setTimeout` instead (D4): https://developer.mozilla.org/en-US/docs/Web/API/Window/setInterval#ensure_that_execution_duration_is_shorter_than_interval_frequency
 - How MySQL uses indexes (D7): https://dev.mysql.com/doc/refman/8.4/en/mysql-indexes.html
 - InnoDB online DDL, adding a secondary index (D7): https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html#online-ddl-index-operations
+- Sequelize: an array in `where` becomes `IN` (step 1 owners query): https://sequelize.org/docs/v6/core-concepts/model-querying-basics/#shorthand-syntax-for-opin

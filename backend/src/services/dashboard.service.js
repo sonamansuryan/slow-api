@@ -1,5 +1,5 @@
 const { fn, col, literal } = require('sequelize');
-const { Product, Sale } = require('../models');
+const { Owner, Product, Sale } = require('../models');
 
 async function getDashboard() {
   const products = await Product.findAll({ order: [['name', 'ASC'], ['id', 'ASC']] });
@@ -12,13 +12,19 @@ async function getDashboard() {
   const salesByProduct = {};
   for (const row of salesRows) salesByProduct[row.productId] = row;
 
+  const ownerIds = [...new Set(products.map((product) => product.ownerId))];
+  const owners = await Owner.findAll({ where: { id: ownerIds } });
+  const ownerById = {};
+  for (const owner of owners) ownerById[owner.id] = owner;
+
   const productCountByOwner = {};
+  for (const product of products) {
+    productCountByOwner[product.ownerId] = (productCountByOwner[product.ownerId] || 0) + 1;
+  }
+
   const rows = [];
   for (const product of products) {
-    const owner = await product.getOwner();
-    if (productCountByOwner[owner.id] === undefined) {
-      productCountByOwner[owner.id] = products.filter((p) => p.ownerId === owner.id).length;
-    }
+    const owner = ownerById[product.ownerId];
     const sales = salesByProduct[product.id];
 
     rows.push({
