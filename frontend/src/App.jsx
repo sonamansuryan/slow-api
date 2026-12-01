@@ -56,6 +56,7 @@ export default function App() {
               product={product}
               open={openId === product.id}
               onToggle={() => setOpenId(openId === product.id ? null : product.id)}
+              updatedAt={updatedAt}
             />
           ))}
         </tbody>

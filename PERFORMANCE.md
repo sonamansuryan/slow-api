@@ -246,10 +246,52 @@ How the script itself was checked:
 - Against a copy of the baseline with four deliberate changes (one stock value, two products swapped, one owner's product count, one owner copy with another email): it reported exactly those four and exited with code 1.
 - Against a throwaway mock of the planned API (pages and an owner endpoint, served from the baseline file): no differences. With page 3 repeating page 4, it reported the 100 duplicated and the 100 missing products; with one wrong product count, it reported that owner.
 
+### Step 2: owner details on click, only the shown fields (D2, D3, D5)
+
+**Changes:**
+- `backend/src/services/dashboard.service.js`: the list selects only `id`, `owner_id`, `name`, `category`, `price_cents` and `stock`, as plain rows, and each product carries `ownerId` instead of its owner. No owner queries or counting remain in the list. New `getOwner(id)`: the owner by primary key, without `notes`, plus a count of their products.
+- `backend/src/controllers/dashboard.controller.js`, `backend/src/router/index.js`: new `GET /api/owners/:id`. An id that isn't a positive integer returns 400, an unknown owner 404.
+- `frontend/src/OwnerDetails.jsx` (new), `ProductRow.jsx`, `App.jsx`: the open row loads its owner when it opens and again after each 15-second reload of the list. It shows "Loading..." until the first answer and "Error: …" if the request fails; closing the row aborts its request.
+
+**Checks:**
+- Data: the comparison script found no differences for 20,000 products and 2,000 owners (owners through the new endpoint).
+- API: bad ids (`abc`, `0`, `-1`, `1.5`, `007`, `12345678901`) return 400 "Owner id must be a positive integer"; an unknown owner (`99999`) returns 404 "Owner not found".
+- Browser (headless Chrome, scripted clicks): 13 of 13 checks passed. Every row's text matches the baseline in order and formatting. Rows open, close and switch, with one open row at a time, and the owner details match the baseline. With the first owner request delayed by 800 ms, a fast second click shows only the second owner. A failed owner request shows "Error: Request failed with status 500". An open row reloads its owner after the 15-second reload without showing "Loading..." again. Screenshots of an open row and of the error state were checked by eye.
+- Default seed: after `npm run db:reset`, the first product and owner 31 match README's example response (apart from the removed fields), and the 13 browser checks passed on 500 products. After `SEED_PRODUCTS=20000 npm run db:reset`, the comparison script again found no differences.
+
+| Measurement | Baseline | Step 1 | Step 2 |
+|---|---|---|---|
+| `GET /api/dashboard`, median of 3 after a warm-up | 8.37 s | 0.70 s | **0.47 s** (0.48, 0.47, 0.47 s) |
+| Response size | 19,283,764 B | 19,283,764 B | **2,932,437 B** (85% less) |
+| Queries per list request | 20,002 | 3 | **2**: products, sales |
+| Time inside MySQL, one list request | about 1.5 s | about 0.47 s | about 0.43 s: sales 418 ms, products 15 ms |
+| Node CPU per list request (CPU profile) | about 6.5 s | about 0.3 s | **about 0.07 s** |
+| `GET /api/owners/:id`, 50 owners one after another | | | median 4.3 ms, max 7.0 ms; 2 queries |
+| Five loads at the same time | 31.5–32.3 s each | 1.67–1.86 s each | **0.56–0.84 s each** (two more runs: 0.53–0.79 s, 0.52–0.77 s) |
+| `/health` during those five loads, every 500 ms | median 6.8 ms, max 210 ms | 318, 328, 426 ms | 46 ms (one check; see below) |
+| Dashboard appears in the browser, 3 cold loads | median 10.5 s | median 3.76 s | **median 2.68 s** (2.61, 2.78, 2.68 s) |
+| … of which waiting for the API | 9.18, 8.09, 8.09 s | 0.78, 0.72, 0.74 s | 0.51, 0.51, 0.48 s |
+| … of which browser work after the response | about 2.2 s | 2.2, 3.0, 2.8 s | 2.0, 2.2, 2.1 s |
+| DOM after load; JS heap | 140,023 elements; 49.8 MB | 140,023; 49.8 MB | 140,023; 34 MB |
+| Opening a row: click to the next paint, 3 rows | median 328 ms (owner shown) | median 320 ms (owner shown) | **median 456 ms** (456, 456, 408 ms; shows "Loading...") |
+| Opening a row: click until the owner is shown | 328 ms | 320 ms | **549–674 ms** (4 rows) |
+| Tab left idle for 60 s | 4 reloads, 77.1 MB | 4 reloads, 77.1 MB | 4 reloads, **11.7 MB**; 0.49–0.59 s each on the server |
+
+What it shows:
+
+- The response is 85% smaller (expected: about 3 MB), and so is every reload: an idle tab now downloads 11.7 MB a minute instead of 77 MB. The browser parses the body in 8 ms instead of 67 ms, and its JS heap went from 49.8 to 34 MB.
+- The list no longer touches owners: 2 queries and about 74 ms of Node CPU (JSON 11 ms, Sequelize 10 ms). Most of the 0.47 s is waiting for the sales sum (418 ms over all 1,004,255 sales), which step 3 limits to one page.
+- An owner request takes about 4 ms. Its product count scans all 20,000 products (`EXPLAIN`: `type: ALL`, 3–4 ms in MySQL), which is the input for the optional `products(owner_id)` index in step 3 (D7).
+- **Opening a row got slower:** the owner appears 0.55–0.67 s after the click, instead of about 0.33 s. A trace of one click shows why: the open row changes twice, first to "Loading..." and then to the details, and each change makes the browser lay out the whole 20,000-row table again (about 250 ms of layout and pre-paint plus 50 ms of paint each time). The owner request itself takes about 5 ms, but its answer waits until the first layout is done. Step 3 shows 50 rows per page, which should remove this cost; it isn't fixed here because no approved change for this step covers it.
+- Under five loads at once, `/health` now waits for a database connection, not for the event loop. Probed every 50 ms, a route that doesn't use MySQL (an unknown URL) answered in median 2–3 ms (max 79–115 ms), while `/health` took up to about 0.5 s. Sequelize's pool has 5 connections by default (`config.js` sets none), and five 0.4-second sales sums hold all of them; step 3's per-page sum should release them within milliseconds. During a single request, the event loop is now blocked for at most about 40 ms (step 1: 167 ms).
+- The browser still renders 20,000 rows (about 2.1 s after the response), which step 3 changes. The extra script time of browser loads 2 and 3 in step 1 did not appear this time.
+
+Measured with the baseline commands. The click-to-owner times and the browser checks come from a second CDP script kept outside the repo, like the measurement script; it delays or fails owner requests through the DevTools `Fetch` domain. The click breakdown comes from a DevTools trace of one load and one click.
+
 ## Sources
 
 - curl write-out variables: https://curl.se/docs/manpage.html#-w
-- Chrome DevTools Protocol (Network, Page, Runtime, Input, Performance, Tracing): https://chromedevtools.github.io/devtools-protocol/
+- Chrome DevTools Protocol (Network, Page, Runtime, Input, Performance, Tracing, Fetch): https://chromedevtools.github.io/devtools-protocol/
 - Long Tasks API: https://developer.mozilla.org/en-US/docs/Web/API/PerformanceLongTaskTiming
 - Event Timing API: https://developer.mozilla.org/en-US/docs/Web/API/PerformanceEventTiming
 - React StrictMode, which explains why the dev server sends the first request twice: https://react.dev/reference/react/StrictMode
@@ -266,3 +308,6 @@ How the script itself was checked:
 - How MySQL uses indexes (D7): https://dev.mysql.com/doc/refman/8.4/en/mysql-indexes.html
 - InnoDB online DDL, adding a secondary index (D7): https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html#online-ddl-index-operations
 - Sequelize: an array in `where` becomes `IN` (step 1 owners query): https://sequelize.org/docs/v6/core-concepts/model-querying-basics/#shorthand-syntax-for-opin
+- React, fetching data in an Effect: the cleanup aborts or ignores the previous request (step 2, `OwnerDetails`): https://react.dev/learn/synchronizing-with-effects#fetching-data
+- Express, errors thrown in async handlers reach the error-handling middleware (step 2, `HttpError` in the owner handler): https://expressjs.com/en/guide/error-handling.html
+- Sequelize connection pool (`pool` option): https://sequelize.org/docs/v6/other-topics/connection-pool/. The default of 5 connections is set in `node_modules/sequelize/lib/dialects/abstract/connection-manager.js` (Sequelize 6.37.8); the docs show 5 only as an example.

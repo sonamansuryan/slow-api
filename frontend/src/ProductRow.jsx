@@ -1,8 +1,8 @@
+import OwnerDetails from './OwnerDetails.jsx';
+
 const money = (cents) => (cents / 100).toFixed(2);
 
-export default function ProductRow({ product, open, onToggle }) {
-  const { owner } = product;
-
+export default function ProductRow({ product, open, onToggle, updatedAt }) {
   return (
     <>
       <tr className={open ? 'product open' : 'product'} onClick={onToggle}>
@@ -16,22 +16,7 @@ export default function ProductRow({ product, open, onToggle }) {
       {open && (
         <tr className="owner">
           <td colSpan={6}>
-            <dl>
-              <dt>Owner</dt>
-              <dd>{owner.name}</dd>
-              <dt>Company</dt>
-              <dd>{owner.company}</dd>
-              <dt>Email</dt>
-              <dd>{owner.email}</dd>
-              <dt>Phone</dt>
-              <dd>{owner.phone}</dd>
-              <dt>City</dt>
-              <dd>{owner.city}</dd>
-              <dt>Owner since</dt>
-              <dd>{new Date(owner.createdAt).toLocaleDateString()}</dd>
-              <dt>Products</dt>
-              <dd>{owner.productCount}</dd>
-            </dl>
+            <OwnerDetails ownerId={product.ownerId} updatedAt={updatedAt} />
           </td>
         </tr>
       )}
