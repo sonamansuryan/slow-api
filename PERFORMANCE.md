@@ -143,6 +143,62 @@ The 15-second reload multiplies all of it by the time the tab stays open.
 - **Payload:** `jq` on `../baseline-dashboard.json`, comparing the size with and without each field.
 - **Browser:** a CDP trace of one load and one row click, summarized as self time per trace event inside each long task. `JSON.parse` was timed separately in the page.
 
+## Decisions (approved before implementation)
+
+Based on the findings above. D6 and D7 follow from D1 and D2.
+
+### What changes
+
+- **D1. Pagination, 50 products per page.** Sorted by name, then id, as today. Previous/Next buttons and "Page X of Y"; the status line keeps the total number of products. A page change loads the new page at once, and a late response for a page the user has left is ignored.
+  - Why: rendering 20,000 rows blocks the browser for about 2.4 s however fast the API is, while the team mostly looks at the first screen (README). One page also limits the server work and the payload of every load and reload, and opening a row re-renders 50 rows instead of 20,000.
+  - Accepted: there is no single long list any more. Browser find (Ctrl+F) searches only the current page, and rows can move between pages when products are added or renamed.
+- **D2. Owner details load through a separate request when a row is opened.** List rows carry only `ownerId`. The open row shows a loading state, or the error if the request fails. While the row stays open, its details reload with the 15-second refresh, as they do today.
+  - Why: building the owner of every row is the main bottleneck (61% of the request for the owner queries, 31% for the counts), while the team opens a handful of rows a day (README).
+  - Accepted: a short wait after a click, and one more endpoint to validate.
+- **D3. Only the fields the page shows are sent.** Products without `description` and `createdAt`, owners without `notes`. The queries select only the columns they need.
+  - Why: 66% of the 19.3 MB is never shown.
+- **D4. The reload stays at 15 seconds, for the current page and the open owner only.** The next reload starts 15 s after the previous one has finished, so reloads never overlap. Reloads pause while the tab is hidden, and one runs at once when the tab becomes visible again.
+  - Why: the reload keeps the numbers current (README), so it stays. `setInterval` in `frontend/src/App.jsx` starts a new reload every 15 s even while the previous one is still running; MDN recommends a recursive `setTimeout` when the work can take longer than the interval. Around ten people keep the dashboard open during working hours (README), and a dashboard doesn't need to poll while it isn't visible (MDN, Page Visibility API).
+  - Accepted: when a hidden tab becomes visible, its numbers are stale until that reload returns.
+- **D5. `GET /api/dashboard` changes in place.** Query parameters `page` (default 1) and `pageSize` (default 50, at most 100). The response becomes `{ updatedAt, page, pageSize, total, products }`, with `ownerId` instead of the `owner` object. A new `GET /api/owners/:id` returns the owner details with the product count. Invalid input returns 400 through the existing `HttpError` and `errorHandler`; an unknown owner returns 404.
+  - Why: D1 and D2 need it. No other client uses the endpoint, so the old all-products response is not kept.
+- **D6. Three queries per page, two per opened row.** A page runs the page of products, the total count, and the sales totals of those products only. The owner request runs the owner by primary key and the count of their products.
+  - Why: no owner queries or counting remain in the list. The 20,000 owner queries and the 40 M checks leave every load, and the sales of 50 products are summed instead of all 1,004,255 sales.
+  - Accepted: the product count moves from JavaScript to SQL; D8 checks it for all 2,000 owners.
+- **D7. An index on `sales(product_id)`,** in a new migration with a `down`. Indexes on `products(name, id)` and `products(owner_id)` are added only if `EXPLAIN` on the new queries shows a need.
+  - Why: without an index, MySQL reads the whole table to find one page's sales; with it, about 2,500 rows (50 products × about 50 sales).
+  - Accepted: more disk space and slightly slower inserts (about 1,400 sales a day). InnoDB adds a secondary index in place, and the table stays readable and writable meanwhile.
+- **D8. An automated data comparison, plus manual checks in the browser.** A Node script in `backend/scripts/`, without new dependencies, rebuilds the full list from all pages and every owner from the owner endpoint. It compares them with `../baseline-dashboard.json` (order, product fields, sales, owner fields, product counts), lists the differences, and exits with an error if there are any. In the browser: formatting, opening and closing rows, one open row at a time, reloads, paging, the hidden-tab pause, and the default seed.
+  - Why: README requirement 6; 20,000 products and 2,000 owners can't be checked by eye. The seed is deterministic, including dates (`backend/scripts/seed.js`), so the baseline stays valid after `db:reset`.
+- **README:** "How the dashboard works" and "Endpoints" are updated at the end to describe the new behavior. "Your task" and "Known issues" stay as they are.
+
+### Order of implementation
+
+One commit per step. Each step is measured under the baseline conditions and checked before the next one starts.
+
+| Step | Decisions | Change | Expected, from the findings |
+|---|---|---|---|
+| 1 | D6 (interim) | In the current endpoint: one query for the owners and one pass over the products for the counts. The response stays the same | About 92% less API time; still 19.3 MB |
+| 2 | D2, D3, D5, D6 | `GET /api/owners/:id`; owner details load on click; the list drops the owner objects and the unused fields | 19.3 MB → about 3 MB |
+| 3 | D1, D5, D6, D7 | Pagination; sales for the page only; the `sales(product_id)` index | 50 rows and a few KB per load |
+| 4 | D4 | The next reload waits for the previous one; reloads pause while the tab is hidden | No overlapping reloads, none while hidden |
+
+- Step 2 replaces step 1's code. Step 1 exists to measure the main fix on its own: its response must equal the baseline apart from `updatedAt` (a `jq` diff).
+- The D8 script gets its own commit before step 2. From step 2 on, the script and the manual checks run after every step.
+- README is updated after step 4.
+
+### Considered, not chosen
+
+- **All products in one list, rendering only the visible rows:** every reload would still send about 3 MB and sum all 1 M sales, browser find would still miss rows off screen, and it needs a library or custom code.
+- **Owner details sent with every page:** opening a row would stay instant, but every reload would carry owner data that is rarely opened.
+- **Keeping the old all-products response:** no client needs it.
+- **Caching the full response on the server:** hides the cost instead of removing it, serves older data, and needs invalidation.
+- **gzip compression:** after D1 and D3 a page is a few KB, and it adds a dependency.
+- **`React.memo` for the rows:** matters only with thousands of rows on the page.
+- **More Node processes or worker threads:** spread the wasted work over more cores instead of removing it.
+- **Keyset pagination:** avoids reading the skipped rows of deep pages but makes "Page X of Y" harder; not needed at 20,000 rows.
+- **A longer reload interval:** changes the documented behavior.
+
 ## Sources
 
 - curl write-out variables: https://curl.se/docs/manpage.html#-w
@@ -158,3 +214,7 @@ The 15-second reload multiplies all of it by the time the tab stays open.
 - Debugging Node.js with `--inspect`: https://nodejs.org/en/learn/getting-started/debugging
 - V8 Profiler domain of the inspector protocol: https://chromedevtools.github.io/devtools-protocol/v8/Profiler/
 - Chrome DevTools Performance panel: https://developer.chrome.com/docs/devtools/performance
+- Page Visibility API, including the use case of a dashboard that stops polling while hidden (D4): https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API
+- `setInterval` when the work can take longer than the interval; recursive `setTimeout` instead (D4): https://developer.mozilla.org/en-US/docs/Web/API/Window/setInterval#ensure_that_execution_duration_is_shorter_than_interval_frequency
+- How MySQL uses indexes (D7): https://dev.mysql.com/doc/refman/8.4/en/mysql-indexes.html
+- InnoDB online DDL, adding a secondary index (D7): https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html#online-ddl-index-operations
