@@ -44,6 +44,105 @@ README's table (5.8 s, 19.3 MB, 6.8 s) comes from another machine. Only our own 
 
 - Earlier numbers from setup were discarded. The API then ran on WebStorm's bundled Node 24, and a dev-server tab reloaded the dashboard every 15 s in the background: the API had used 10.5 min of CPU in 30 min.
 
+## Findings (investigation, before any change)
+
+**Main bottleneck.** The API does far more work than the page needs, and the page asks for all of it again every 15 s.
+- One request runs 20,002 queries. The per-product owner lookups (N+1) take about 61% of the 8.4 s, and the owner product count, which grows with owners × products, takes about 31%. Together that is about 92%, and it is mostly CPU in Node (Sequelize), not MySQL.
+- The response is 19.3 MB. About 66% of it is never shown, and another 20% is shown only after a click.
+- The browser then needs about 2.4 s to render 20,000 rows, though the team mostly looks at the first screen.
+
+### Where one API request spends its time
+
+Temporary `performance.now()` timers in `getDashboard()` (not committed), median of 3 requests after a warm-up:
+
+| Part | Time | Share |
+|---|---|---|
+| Owner queries: `await product.getOwner()` for each of the 20,000 products | 5.04 s | 61% |
+| Owner product counts: `products.filter(…)` once per owner, 2,000 × 20,000 = 40 M checks | 2.56 s | 31% |
+| Sales totals for all products (`SUM … GROUP BY` over 1,004,255 sales) | 0.41 s | 5% |
+| Loading all products, all columns | 0.13 s | 1.5% |
+| JSON serialization of the result | 0.08 s | 1% |
+| Building the response rows | 0.05 s | 0.7% |
+| **Total in `getDashboard()`** | **8.28 s** | |
+
+- **Queries per request** (`SQL_LOG=1`): 20,002 in total:
+  - 1 products query;
+  - 1 sales aggregate;
+  - 20,000 × `SELECT … FROM owners WHERE id = ?`, one per product, each also fetching the unused `notes`.
+- **Time inside MySQL** (`performance_schema.events_statements_summary_by_digest`, one request):
+  - the 20,000 owner lookups take only 1.07 s (53 µs each);
+  - the sales aggregate takes 0.40 s (1,004,255 rows examined, one temporary table);
+  - the products query takes 42 ms (20,000 rows sorted).
+
+  That is about 1.5 s of the 8.4 s; the rest is spent in Node.
+- **CPU profile** (inspector protocol, one request of 8.7 s):
+
+  | Where | Share |
+  |---|---|
+  | Sequelize | 36% |
+  | Idle, waiting for MySQL | 25% |
+  | App code, mostly the inlined `filter` loop | 15% |
+  | lodash and other packages | 8% |
+  | mysql2 | 4% |
+  | Garbage collection | 3% |
+
+  The top function is Sequelize's attribute getter `Model.get` (1.26 s), which the `filter` calls about 40 M times through `p.ownerId`. So the owner lookups cost mostly per-query ORM and driver work plus round trips, and the count costs CPU.
+- **Query plans** (`EXPLAIN` / `EXPLAIN ANALYZE`):
+  - products: `type: ALL`, `Using filesort`. A full scan plus an in-memory sort of 20,000 rows, about 30 ms.
+  - sales: `type: ALL`, `Using temporary`. A full scan of 1 M sales into a temporary table, about 445 ms, on every request.
+  - owner: `type: const` on the primary key. The row is read during optimization ("Rows fetched before execution"), and the whole statement takes 53 µs on average inside MySQL. The query is as fast as it can be; the cost is the 20,000 calls, which a slow query log would never show.
+  - Only primary keys exist. There is no index on `sales.product_id` or `products.owner_id`, which would matter only for queries that read a subset.
+
+### Where the 19.3 MB go
+
+Measured with `jq` on the saved response, as the bytes that disappear when a field is deleted:
+
+| Part | Size | Share | Shown on the page |
+|---|---|---|---|
+| Product `description` | 7.62 MB | 39.5% | never |
+| Owner `notes` | 4.30 MB | 22.3% | never |
+| Product `createdAt` | 0.78 MB | 4.0% | never |
+| Other owner fields | 3.94 MB | 20.4% | only in an open row |
+| What the table shows (all 20,000 rows) | 2.64 MB | 13.7% | yes |
+
+Each of the 2,000 owners is sent about 10 times, once per product.
+
+### Browser
+
+- After the 19.3 MB arrive, the main thread is blocked for about 2.4 s in two long tasks (from a DevTools trace):
+  - about 1.25 s of JavaScript, while React renders 20,000 rows and creates the DOM. `JSON.parse` of the body is only 67 ms of that;
+  - about 1.16 s of rendering 140,023 elements: layout 710 ms, style 211 ms, pre-paint 156 ms, paint 49 ms.
+- Opening a row takes 320–450 ms:
+  - every row re-renders, about 100 ms of script. `App` passes a new `onToggle` to each of the 20,000 rows, and the rows are not memoized;
+  - the whole table is laid out again: about 125 ms layout and 117 ms pre-paint.
+
+  Even moving the mouse over the table produces frames of 56–104 ms (Event Timing).
+- The 15-second reload repeats everything. An idle tab downloaded 77 MB in a minute, and each reload costs the server about 8.5 s, so one open tab keeps the API busy more than half the time.
+
+### Several users at once
+
+Five loads at once took 31.5–32.3 s each, while `/health` stayed fast (median 6.8 ms). One request needs about 6.5 s of CPU: 8.7 s minus 2.2 s spent waiting. Five of them on Node's single JavaScript thread need about 32.5 s, which is exactly what was measured. No single call blocks the server; the work per request is simply too large, and concurrent requests queue behind each other.
+
+### Why it only shows with production data
+
+| Cost | How it grows | Default seed (500 products) | Production (20,000 products) |
+|---|---|---|---|
+| Owner queries | linearly with products | 500 | 20,000 |
+| Owner count checks | owners × products; with one owner per 10 products, that is quadratic | 50 × 500 = 25,000 | 2,000 × 20,000 = 40,000,000 (1,600×) |
+| Payload | linearly | 0.5 MB (README; the data is deterministic) | 19.3 MB |
+| DOM | linearly | — | 140,023 elements |
+
+The 15-second reload multiplies all of it by the time the tab stays open.
+
+### How the investigation was done
+
+- **Query count:** `SQL_LOG=1 npm start`, one request, counting the `Executing` lines grouped by statement.
+- **Timers:** temporary `performance.now()` calls around each part of `getDashboard()`, 3 requests after a warm-up. The file was restored with `git checkout` afterwards.
+- **CPU profile:** the API started with `node --inspect`, and one request recorded through the inspector protocol (`Profiler.start`/`stop`, 250 µs sampling). The `.cpuprofile` file can be opened in Chrome DevTools.
+- **MySQL:** as root, `TRUNCATE performance_schema.events_statements_summary_by_digest`, one request, then a read of the digest table. `EXPLAIN` and `EXPLAIN ANALYZE` ran on the statements copied from the SQL log.
+- **Payload:** `jq` on `../baseline-dashboard.json`, comparing the size with and without each field.
+- **Browser:** a CDP trace of one load and one row click, summarized as self time per trace event inside each long task. `JSON.parse` was timed separately in the page.
+
 ## Sources
 
 - curl write-out variables: https://curl.se/docs/manpage.html#-w
@@ -52,3 +151,10 @@ README's table (5.8 s, 19.3 MB, 6.8 s) comes from another machine. Only our own 
 - Event Timing API: https://developer.mozilla.org/en-US/docs/Web/API/PerformanceEventTiming
 - React StrictMode, which explains why the dev server sends the first request twice: https://react.dev/reference/react/StrictMode
 - Testing the production build locally with `vite preview`: https://vite.dev/guide/static-deploy.html#testing-the-app-locally
+- Sequelize logging option (used through `SQL_LOG`): https://sequelize.org/docs/v6/getting-started/#logging
+- MySQL `EXPLAIN` output: https://dev.mysql.com/doc/refman/8.4/en/explain-output.html
+- MySQL `EXPLAIN ANALYZE`: https://dev.mysql.com/doc/refman/8.4/en/explain.html#explain-analyze
+- MySQL statement summary tables (performance_schema): https://dev.mysql.com/doc/refman/8.4/en/performance-schema-statement-summary-tables.html
+- Debugging Node.js with `--inspect`: https://nodejs.org/en/learn/getting-started/debugging
+- V8 Profiler domain of the inspector protocol: https://chromedevtools.github.io/devtools-protocol/v8/Profiler/
+- Chrome DevTools Performance panel: https://developer.chrome.com/docs/devtools/performance
