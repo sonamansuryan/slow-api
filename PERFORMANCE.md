@@ -2,6 +2,8 @@
 
 Measurements, findings, decisions and sources for the dashboard performance task (README, "Your task").
 
+**Summary.** The dashboard was slow because the API ran one owner query per product (20,000 per load) and counted each owner's products by scanning all products, sent 19.3 MB of which two thirds was never shown, and the browser rendered all 20,000 rows; every open tab repeated this every 15 seconds. Now a page of 50 products takes about 7 ms in the API and 7.4 KB on the wire, and the dashboard appears in under 0.1 s instead of 10.5 s. See "Before and after" and "Notes for the review" near the end.
+
 ## Environment
 
 - Machine: Intel Core i3-10100 (4 cores, 8 threads), 15 GiB RAM, Ubuntu 24.04.5 (kernel 7.0.0-44). The usual desktop apps (browser, IDE) were running, the same for every measurement.
@@ -384,6 +386,73 @@ What it shows:
 - Default seed: README's example matches, and the 20 browser checks passed on 500 products. After reseeding production data, the comparison script again found no differences.
 
 The standard measurements didn't change with this step: the dashboard appears after 84 ms (median of 111, 84 and 71 ms), with 377 elements and no long tasks; opening a row takes 24 ms, 16 ms and under 16 ms to the next paint; a visible idle tab reloads 4 times a minute (30 KB); page 1 takes 6.7 ms in the API.
+
+## Before and after
+
+Before: the starter as received (commit `7150b36`), from the baseline above. After: the final code, measured in the final check below with the same commands and conditions.
+
+| Measurement | Before | After |
+|---|---|---|
+| `GET /api/dashboard`, median of 3 after a warm-up | 8.37 s (every product) | **6.8 ms** (page 1); 17.5 ms for the last page |
+| Response size | 19,283,764 B | **7,389 B** |
+| Queries per request | 20,002 | **3** |
+| Time inside MySQL per request | about 1.5 s | about 5.6 ms |
+| Node CPU per request | about 6.5 s | about 2 ms |
+| Five loads at the same time | 31.5–32.3 s each | **9–20 ms each** (three runs) |
+| `/health` while the API is busy | median 6.8 ms, max 210 ms | median 2.7 ms, max 63 ms (100 loads, 5 at a time) |
+| Dashboard appears in the browser, median of 3 cold loads | 10.5 s | **84 ms** (125, 84, 82 ms) |
+| … of which waiting for the API | 8.1–9.2 s | 8–15 ms |
+| Long tasks after the response | about 1.0 s and 1.15 s | none |
+| DOM after load; JS heap | 140,023 elements; 49.8 MB | 377 elements; 1.7 MB |
+| Opening a row: click until the owner is shown | 328 ms | **44–49 ms** |
+| Visible tab left idle for 60 s | 4 reloads, 77.1 MB | 4 reloads, 30 KB |
+| Hidden tab | keeps reloading every 15 s | no reloads; reloads 16 ms after it is shown |
+
+What changed, one commit each (details under "Results by step"):
+1. Owners in one query and a single-pass count (interim): 8.37 s → 0.70 s.
+2. Owner details on click, only the shown fields: 19.3 MB → 2.9 MB.
+3. Pagination, sales per page, `sales(product_id)` index: 0.47 s → 12 ms; the dashboard appears in under 0.1 s.
+4. `products(name, id)` index (step 3b): page 1 from 12 ms to 6.7 ms.
+5. Reloads that wait for each other and pause in hidden tabs (step 4).
+
+### Final check
+
+On freshly seeded production data (`SEED_PRODUCTS=20000 npm run db:reset`, all 5 migrations up), with the API restarted and the frontend rebuilt from the committed sources:
+- the comparison script found no differences for 20,000 products and 2,000 owners;
+- the 20 browser checks passed, including all 400 pages, and the reload check found no overlapping reloads and no reloads in a hidden tab;
+- invalid `page`, `pageSize` and owner ids return 400, and an unknown owner 404;
+- both index migrations undo and apply again; page 1 took 152 ms without them and 7 ms with them;
+- with the default seed, README's examples match the API and the 20 browser checks passed on 500 products. After reseeding production data, the comparison script again found no differences.
+
+The "after" column above comes from this run.
+
+## Notes for the review
+
+### Root cause
+
+- **The API did far more work than the page needed.** For every product it loaded the owner with a separate query, one after another: 20,000 queries per load, cheap in MySQL (53 µs each) but expensive in round trips and Sequelize objects. It then counted each owner's products by scanning all products, 40 million checks. These two loops were 92% of the 8.4 s, mostly Node CPU on its single JavaScript thread.
+- **It sent and rendered everything.** Each load was 19.3 MB, two thirds of it never shown (descriptions and owner notes) and a fifth only after a click. The browser built 140,023 elements, with about 2.4 s of blocked main thread, although the team mostly looks at the first screen.
+- **Every open tab repeated it every 15 seconds**, and the reloads could overlap. One load needed about 6.5 s of CPU, so a few open tabs kept the API busy, and five loads at once took 32 s each.
+- **It only showed with production data**, because the owner queries grow with the number of products, the count with owners × products, and the payload and the DOM with the number of products.
+
+### Trade-offs
+
+- **Pagination** (50 per page): the list is no longer one long page. The browser's find searches only the current page, reaching a product far down the alphabet takes paging, rows can move between pages when products are added or renamed, and column widths follow the rows on the page. Deep pages still sort all products (about 17 ms for the last page), because an offset skips rows instead of avoiding them.
+- **Owner details on click**: one extra request per opened row (about 4 ms in the API, about 45 ms until the owner is on screen), a loading and an error state, and one more endpoint to validate.
+- **A smaller API response**: `description`, the product's `createdAt` and the owner's `notes` are gone, and owners are no longer embedded. That would break other clients of `/api/dashboard`; there are none.
+- **Indexes**: more disk space and slightly slower inserts; reseeding production data takes 13–14 s instead of about 12 s. `products(owner_id)` was left out: the owner's product count scans 20,000 rows (3–4 ms), but only for an open row.
+- **Reloads**: the interval is now 15 s plus the request time, and a tab that was hidden shows old numbers for a few tens of milliseconds after it is shown again.
+- **Order of the steps**: step 1 was replaced by step 2; it was kept to measure the main fix on its own. Step 2 made opening a row slower (about 0.6 s) until pagination in step 3 removed the cost.
+
+### What I would do with more time
+
+- **Search by product name** on the server, to replace the browser's find across pages. It's a new feature, so it needs the team's input first.
+- **Keyset pagination** (`WHERE (name, id) > (…)`) if the number of products grows a lot, so that deep pages don't sort the whole table.
+- **Automated tests in the repo**: API tests for paging, validation and the owner endpoint, and the browser checks (now scripts outside the repo) as end-to-end tests in CI.
+- **Pre-computed sales totals** per product, if sales grow far beyond a million rows; today the sums for a page take about 3.5 ms.
+- **Caching unchanged pages** with ETags: `updatedAt` changes on every response, so nothing can be cached yet.
+- **Housekeeping**: `backend/package-lock.json` still points to the private registry (206 URLs), and the comparison script still supports the old response shapes, which are no longer needed.
+- **Differently**: I would do pagination before loading owners on click, which would have avoided the temporary slowdown of step 2.
 
 ## Sources
 
